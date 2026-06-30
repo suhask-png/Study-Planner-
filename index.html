@@ -49,6 +49,21 @@
   .progress-bar { height:6px; border-radius:3px; background:#243329; overflow:hidden; margin-bottom:12px; }
   .progress-fill { height:100%; border-radius:3px; background:#C68A3F; transition:width .4s ease; }
   .schedule-title { font-size:11px; letter-spacing:.12em; color:#8FA38F; text-transform:uppercase; margin-bottom:12px; }
+  .legend { display:flex; gap:16px; margin-bottom:14px; flex-wrap:wrap; }
+  .legend-item { display:flex; align-items:center; gap:6px; font-size:12px; color:#8FA38F; }
+  .legend-swatch { width:10px; height:10px; border-radius:3px; }
+  .grid-scroll { overflow-x:auto; -webkit-overflow-scrolling:touch; padding-bottom:8px; margin:0 -20px; padding-left:20px; padding-right:20px; }
+  .grid-table { display:flex; gap:8px; min-width:min-content; }
+  .grid-col { display:flex; flex-direction:column; min-width:108px; }
+  .grid-col.today .grid-col-head { color:#C68A3F; border-bottom-color:#C68A3F; }
+  .grid-col-head { font-family:'Fraunces',serif; font-size:14px; font-weight:600; text-align:center; padding:8px 0; border-bottom:2px solid #3A4A41; margin-bottom:8px; }
+  .grid-box { border-radius:10px; padding:10px 8px; margin-bottom:8px; min-height:48px; display:flex; flex-direction:column; justify-content:center; cursor:pointer; transition:transform .12s ease, opacity .15s ease; }
+  .grid-box:active { transform:scale(0.96); }
+  .grid-box.done { opacity:0.45; }
+  .grid-box-name { font-size:12.5px; font-weight:600; color:#16201C; line-height:1.25; }
+  .grid-box-hours { font-size:11px; color:#16201C; opacity:0.75; margin-top:2px; }
+  .grid-box.revision { border:1.5px dashed #16201C44; }
+  .grid-free { font-size:11px; color:#5A6E62; text-align:center; padding:10px 0; }
   .day-row { border-bottom:1px solid #243329; padding:14px 4px; display:flex; gap:14px; }
   .day-row.today { background:#1D2A2440; }
   .day-label { min-width:50px; font-size:15px; font-weight:600; font-family:'Fraunces',serif; }
@@ -104,6 +119,355 @@
 
 <script>
 (function(){
+  "use strict";
+  var DIFFICULTY = [
+    { label:"Easy", value:1, color:"#3B82C4" },
+    { label:"Medium", value:2, color:"#D6A331" },
+    { label:"Hard", value:3, color:"#C44B3B" }
+  ];
+
+  var state = {
+    examDate:"", hoursPerDay:3, subjects:[{name:"",difficulty:2}],
+    schedule:null, startDate:null, tasks:[], doneMap:{}
+  };
+
+  function diffMeta(v){ for (var i=0;i<DIFFICULTY.length;i++) if (DIFFICULTY[i].value===v) return DIFFICULTY[i]; return DIFFICULTY[1]; }
+
+  function daysUntil(dateStr){
+    var today = new Date(); today.setHours(0,0,0,0);
+    var target = new Date(dateStr); target.setHours(0,0,0,0);
+    return Math.round((target-today)/86400000);
+  }
+  function todayKey(){ return new Date().toISOString().slice(0,10); }
+  function dateForDayNumber(startDateStr, dayNum){
+    var d = new Date(startDateStr);
+    d.setDate(d.getDate() + (dayNum-1));
+    return d.toISOString().slice(0,10);
+  }
+
+  function generateSchedule(subjects, daysLeft, hoursPerDay){
+    var totalWeight = subjects.reduce(function(s,sub){ return s+sub.difficulty; },0);
+    var studyDays = Math.max(daysLeft-1,1);
+    var totalHours = studyDays*hoursPerDay;
+    var subjectHours = subjects.map(function(sub){
+      return Object.assign({}, sub, { totalHours: Math.round((sub.difficulty/totalWeight)*totalHours*10)/10 });
+    });
+    var remaining = subjectHours.map(function(s){ return Object.assign({}, s, { left: s.totalHours }); });
+    var schedule = [];
+    for (var d=0; d<daysLeft; d++){
+      var isLastDay = d === daysLeft-1;
+      var dayPlan = [];
+      if (isLastDay){
+        var perSubject = Math.round((hoursPerDay/subjects.length)*10)/10;
+        subjects.forEach(function(sub){
+          dayPlan.push({subject:sub.name, hours:perSubject, difficulty:sub.difficulty, revision:true});
+        });
+      } else {
+        var hoursLeftToday = hoursPerDay;
+        var sorted = remaining.filter(function(s){ return s.left>0; }).sort(function(a,b){ return b.left-a.left; });
+        var slice = sorted.length ? hoursLeftToday/Math.min(sorted.length, subjects.length) : 0;
+        var topN = Math.max(2, Math.ceil(subjects.length/2));
+        sorted.slice(0, topN).forEach(function(sub){
+          if (hoursLeftToday<=0) return;
+          var alloc = Math.min(slice, sub.left, hoursLeftToday);
+          var rounded = Math.round(alloc*10)/10;
+          if (rounded>0){
+            dayPlan.push({subject:sub.name, hours:rounded, difficulty:sub.difficulty, revision:false});
+            hoursLeftToday -= rounded;
+            var ref = remaining.filter(function(r){ return r.name===sub.name; })[0];
+            ref.left = Math.max(0, ref.left-rounded);
+          }
+        });
+      }
+      schedule.push({day:d+1, plan:dayPlan});
+    }
+    return schedule;
+  }
+
+  function persist(){
+    try { localStorage.setItem("plan-state-v2", JSON.stringify(state)); } catch(e){}
+  }
+  function load(){
+    try {
+      var raw = localStorage.getItem("plan-state-v2");
+      if (raw){
+        var data = JSON.parse(raw);
+        state = Object.assign(state, data);
+      }
+    } catch(e){}
+  }
+
+  // ---------- SETUP STAGE RENDER ----------
+  var examDateEl = document.getElementById("examDate");
+  var hoursPerDayEl = document.getElementById("hoursPerDay");
+  var subjectsListEl = document.getElementById("subjectsList");
+  var tasksListEl = document.getElementById("tasksList");
+  var newTaskNameEl = document.getElementById("newTaskName");
+  var newTaskTimeEl = document.getElementById("newTaskTime");
+  var generateBtn = document.getElementById("generateBtn");
+  var daysLeftHint = document.getElementById("daysLeftHint");
+  var setupStage = document.getElementById("setupStage");
+  var planStage = document.getElementById("planStage");
+  var resetBtn = document.getElementById("resetBtn");
+
+  function renderSubjects(){
+    subjectsListEl.innerHTML = "";
+    state.subjects.forEach(function(sub, i){
+      var row = document.createElement("div");
+      row.className = "subj-row";
+      var input = document.createElement("input");
+      input.type = "text"; input.placeholder = "Subject " + (i+1); input.value = sub.name;
+      input.addEventListener("input", function(){ state.subjects[i].name = input.value; updateGenerateState(); });
+      var select = document.createElement("select");
+      DIFFICULTY.forEach(function(d){
+        var opt = document.createElement("option");
+        opt.value = d.value; opt.textContent = d.label;
+        if (sub.difficulty === d.value) opt.selected = true;
+        select.appendChild(opt);
+      });
+      select.addEventListener("change", function(){ state.subjects[i].difficulty = Number(select.value); });
+      row.appendChild(input); row.appendChild(select);
+      if (state.subjects.length > 1){
+        var del = document.createElement("button");
+        del.className = "icon-btn"; del.innerHTML = "✕";
+        del.addEventListener("click", function(){ state.subjects.splice(i,1); renderSubjects(); updateGenerateState(); });
+        row.appendChild(del);
+      }
+      subjectsListEl.appendChild(row);
+    });
+  }
+
+  function renderTasks(){
+    tasksListEl.innerHTML = "";
+    state.tasks.forEach(function(t){
+      var row = document.createElement("div");
+      row.className = "task-row";
+      row.innerHTML = '<span class="ff-body" style="font-size:14px;">' + escapeHtml(t.name) +
+        (t.time ? ' <span class="dim">· '+t.time+'</span>' : '') + '</span>';
+      var del = document.createElement("button");
+      del.className = "icon-btn"; del.innerHTML = "✕";
+      del.addEventListener("click", function(){
+        state.tasks = state.tasks.filter(function(x){ return x.id !== t.id; });
+        renderTasks(); persist();
+      });
+      row.appendChild(del);
+      tasksListEl.appendChild(row);
+    });
+  }
+
+  function escapeHtml(s){
+    var d = document.createElement("div"); d.textContent = s; return d.innerHTML;
+  }
+
+  function updateGenerateState(){
+    var daysLeft = state.examDate ? daysUntil(state.examDate) : null;
+    var hasSubject = state.subjects.some(function(s){ return s.name.trim(); });
+    var ok = state.examDate && daysLeft > 0 && hasSubject && state.hoursPerDay > 0;
+    generateBtn.disabled = !ok;
+    generateBtn.className = "generate-btn ff-display" + (ok ? " active" : "");
+    if (state.examDate){
+      if (daysLeft > 0){
+        daysLeftHint.textContent = daysLeft + " days from today";
+        daysLeftHint.style.color = "#C68A3F";
+      } else {
+        daysLeftHint.textContent = "Pick a date in the future";
+        daysLeftHint.style.color = "#A8453E";
+      }
+    } else {
+      daysLeftHint.textContent = "";
+    }
+  }
+
+  examDateEl.addEventListener("change", function(){ state.examDate = examDateEl.value; updateGenerateState(); });
+  hoursPerDayEl.addEventListener("input", function(){ state.hoursPerDay = Number(hoursPerDayEl.value); updateGenerateState(); });
+  document.getElementById("addSubjectBtn").addEventListener("click", function(){
+    state.subjects.push({name:"", difficulty:2});
+    renderSubjects(); updateGenerateState();
+  });
+  document.getElementById("addTaskBtn").addEventListener("click", function(){
+    var name = newTaskNameEl.value.trim();
+    if (!name) return;
+    state.tasks.push({ id: Date.now().toString(), name:name, time:newTaskTimeEl.value||"" });
+    newTaskNameEl.value = ""; newTaskTimeEl.value = "";
+    renderTasks(); persist();
+  });
+  generateBtn.addEventListener("click", function(){
+    if (generateBtn.disabled) return;
+    var clean = state.subjects.filter(function(s){ return s.name.trim(); });
+    var daysLeft = daysUntil(state.examDate);
+    var sd = todayKey();
+    state.schedule = generateSchedule(clean, daysLeft, state.hoursPerDay);
+    state.subjects = clean;
+    state.startDate = sd;
+    persist();
+    showPlanStage();
+  });
+  resetBtn.addEventListener("click", function(){
+    state = { examDate:"", hoursPerDay:3, subjects:[{name:"",difficulty:2}], schedule:null, startDate:null, tasks:[], doneMap:{} };
+    try { localStorage.removeItem("plan-state-v2"); } catch(e){}
+    showSetupStage();
+  });
+
+  // ---------- PLAN STAGE RENDER ----------
+  function currentDayNumber(){
+    if (!state.startDate || !state.schedule) return null;
+    var start = new Date(state.startDate); var now = new Date();
+    now.setHours(0,0,0,0); start.setHours(0,0,0,0);
+    var diff = Math.round((now-start)/86400000)+1;
+    return Math.min(Math.max(diff,1), state.schedule.length);
+  }
+
+  function computeStreak(curDay){
+    if (!state.schedule || !state.startDate) return 0;
+    var count = 0;
+    for (var dayNum = curDay-1; dayNum>=1; dayNum--){
+      var dk = dateForDayNumber(state.startDate, dayNum);
+      var day = state.schedule.filter(function(d){ return d.day===dayNum; })[0];
+      if (!day) break;
+      var allDone = day.plan.every(function(p){ return state.doneMap[dk+"::subj::"+p.subject]; });
+      var tasksAllDone = state.tasks.every(function(t){ return state.doneMap[dk+"::task::"+t.id]; });
+      if (day.plan.length>0 && allDone && (state.tasks.length===0 || tasksAllDone)) count++;
+      else break;
+    }
+    return count;
+  }
+
+  function toggleDone(key){
+    state.doneMap[key] = !state.doneMap[key];
+    persist();
+    showPlanStage();
+  }
+
+  function showSetupStage(){
+    setupStage.style.display = "block";
+    planStage.style.display = "none";
+    resetBtn.style.display = "none";
+    examDateEl.value = state.examDate || "";
+    hoursPerDayEl.value = state.hoursPerDay || 3;
+    renderSubjects();
+    renderTasks();
+    updateGenerateState();
+  }
+
+  function showPlanStage(){
+    setupStage.style.display = "none";
+    planStage.style.display = "block";
+    resetBtn.style.display = "flex";
+
+    var schedule = state.schedule;
+    var curDay = currentDayNumber();
+    var todayDk = todayKey();
+    var todaysPlan = (schedule.filter(function(d){return d.day===curDay;})[0] || {plan:[]}).plan;
+    var streak = computeStreak(curDay);
+
+    var totalBySubj = {};
+    schedule.forEach(function(day){ day.plan.forEach(function(p){ totalBySubj[p.subject] = (totalBySubj[p.subject]||0)+p.hours; }); });
+    var doneBySubj = {};
+    schedule.forEach(function(day){
+      var dk = dateForDayNumber(state.startDate, day.day);
+      day.plan.forEach(function(p){
+        if (state.doneMap[dk+"::subj::"+p.subject]) doneBySubj[p.subject] = (doneBySubj[p.subject]||0)+p.hours;
+      });
+    });
+
+    var html = "";
+
+    // Today's focus card
+    html += '<div class="card focus">';
+    html += '<div class="card-title ff-body"><span>Today\'s Focus</span>';
+    if (streak>0) html += '<span class="streak ff-body">🔥 '+streak+' day streak</span>';
+    html += '</div>';
+    if (todaysPlan.length===0 && state.tasks.length===0){
+      html += '<span class="ff-body" style="font-size:14px;color:#5A6E62;">Nothing scheduled today.</span>';
+    }
+    todaysPlan.forEach(function(p){
+      var key = todayDk+"::subj::"+p.subject;
+      var done = !!state.doneMap[key];
+      var dm = diffMeta(p.difficulty);
+      html += '<div class="check-row" data-key="'+key+'">';
+      html += '<div class="checkbox'+(done?' done':'')+'">'+(done?'✓':'')+'</div>';
+      html += '<span class="check-label ff-body'+(done?' done':'')+'">'+escapeHtml(p.subject)+' <span class="dim">· '+p.hours+'h'+(p.revision?' · revision':'')+'</span></span>';
+      html += '<span class="dot" style="background:'+dm.color+'"></span>';
+      html += '</div>';
+    });
+    state.tasks.forEach(function(t){
+      var key = todayDk+"::task::"+t.id;
+      var done = !!state.doneMap[key];
+      html += '<div class="check-row" data-key="'+key+'">';
+      html += '<div class="checkbox'+(done?' done':'')+'">'+(done?'✓':'')+'</div>';
+      html += '<span class="check-label ff-body'+(done?' done':'')+'">'+escapeHtml(t.name)+'</span>';
+      if (t.time) html += '<span class="dim ff-body" style="font-size:12px;">⏱ '+t.time+'</span>';
+      html += '</div>';
+    });
+    html += '</div>';
+
+    // Progress card
+    html += '<div class="card"><div class="card-title ff-body"><span>Progress</span></div>';
+    Object.keys(totalBySubj).forEach(function(name){
+      var total = totalBySubj[name];
+      var done = doneBySubj[name]||0;
+      var pct = Math.min(100, Math.round((done/total)*100));
+      html += '<div class="progress-line ff-body"><span>'+escapeHtml(name)+'</span><span class="dim">'+done+'h / '+total+'h</span></div>';
+      html += '<div class="progress-bar"><div class="progress-fill" style="width:'+pct+'%;"></div></div>';
+    });
+    html += '</div>';
+
+    html += '<div class="schedule-title ff-body">Full schedule</div>';
+    html += '<div class="legend ff-body">';
+    html += '<div class="legend-item"><span class="legend-swatch" style="background:#C44B3B;"></span>Hard</div>';
+    html += '<div class="legend-item"><span class="legend-swatch" style="background:#D6A331;"></span>Medium</div>';
+    html += '<div class="legend-item"><span class="legend-swatch" style="background:#3B82C4;"></span>Easy</div>';
+    html += '</div>';
+
+    html += '<div class="grid-scroll"><div class="grid-table">';
+    schedule.forEach(function(day){
+      var dk = dateForDayNumber(state.startDate, day.day);
+      var isToday = day.day === curDay;
+      html += '<div class="grid-col'+(isToday?' today':'')+'">';
+      html += '<div class="grid-col-head">Day '+day.day+'</div>';
+      if (day.plan.length===0){
+        html += '<div class="grid-free ff-body">Free</div>';
+      } else {
+        day.plan.forEach(function(p){
+          var dm = diffMeta(p.difficulty);
+          var key = dk+"::subj::"+p.subject;
+          var done = !!state.doneMap[key];
+          html += '<div class="grid-box'+(done?' done':'')+(p.revision?' revision':'')+'" style="background:'+dm.color+';" data-key="'+key+'">';
+          html += '<div class="grid-box-name ff-body">'+escapeHtml(p.subject)+'</div>';
+          html += '<div class="grid-box-hours ff-body">'+p.hours+'h'+(p.revision?' · rev':'')+'</div>';
+          html += '</div>';
+        });
+      }
+      html += '</div>';
+    });
+    html += '</div></div>';
+
+    html += '<div class="footer-note ff-body">Check things off as you go — your streak and progress update automatically.</div>';
+
+    planStage.innerHTML = html;
+
+    // attach handlers
+    var rows = planStage.querySelectorAll(".check-row");
+    rows.forEach(function(row){
+      row.addEventListener("click", function(){ toggleDone(row.getAttribute("data-key")); });
+    });
+    var boxes = planStage.querySelectorAll(".grid-box");
+    boxes.forEach(function(box){
+      box.addEventListener("click", function(){ toggleDone(box.getAttribute("data-key")); });
+    });
+  }
+
+  // ---------- INIT ----------
+  load();
+  if (state.schedule){
+    showPlanStage();
+  } else {
+    showSetupStage();
+  }
+})();
+</script>
+</body>
+</html>(function(){
   "use strict";
   var DIFFICULTY = [
     { label:"Easy", value:1, color:"#6B8F71" },
